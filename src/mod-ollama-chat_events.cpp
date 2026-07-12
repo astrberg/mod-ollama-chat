@@ -713,3 +713,47 @@ void ChatOnGuildMemberChange::OnGuildMemberLogin(Player* player, Guild* guild)
         eventChatter.DispatchGameEvent(player, g_GuildEventTypeGuildLogin, guild->GetName());
 }
 
+ChatOnEmote::ChatOnEmote() : PlayerScript("ChatOnEmote") {}
+
+void ChatOnEmote::OnPlayerTextEmote(Player* player, uint32 textEmote, uint32 /*emoteNum*/, ObjectGuid targetGuid)
+{
+    if (!g_Enable || !g_EnableEventChatter || !player || player->IsGameMaster())
+        return;
+
+    // Only care if a real player emoted at a bot
+    bool playerIsReal = !PlayerbotsMgr::instance().GetPlayerbotAI(player);
+    if (!playerIsReal)
+        return;
+
+    // Find the targeted bot
+    Player* bot = nullptr;
+    if (targetGuid.IsPlayer())
+        bot = ObjectAccessor::FindPlayer(targetGuid);
+    if (!bot || !PlayerbotsMgr::instance().GetPlayerbotAI(bot))
+        return;
+
+    // 50% chance to react (avoids spamming on every emote)
+    if (urand(0, 99) >= 50)
+        return;
+
+    // Map textEmote to a short reaction description for the LLM
+    std::string emoteDesc;
+    switch (textEmote)
+    {
+        case TEXT_EMOTE_WAVE:    emoteDesc = "waved at you"; break;
+        case TEXT_EMOTE_DANCE:   emoteDesc = "started dancing near you"; break;
+        case TEXT_EMOTE_SALUTE:  emoteDesc = "saluted you"; break;
+        case TEXT_EMOTE_BOW:     emoteDesc = "bowed to you"; break;
+        case TEXT_EMOTE_CHEER:   emoteDesc = "cheered at you"; break;
+        case TEXT_EMOTE_LAUGH:   emoteDesc = "laughed at you"; break;
+        case TEXT_EMOTE_POINT:   emoteDesc = "pointed at you"; break;
+        case TEXT_EMOTE_SIT:     emoteDesc = "sat down nearby"; break;
+        case TEXT_EMOTE_HUG:     emoteDesc = "tried to hug you"; break;
+        case TEXT_EMOTE_SPIT:    emoteDesc = "spat at you"; break;
+        case TEXT_EMOTE_RUDE:    emoteDesc = "made a rude gesture at you"; break;
+        default:                 emoteDesc = "emoted at you"; break;
+    }
+
+    eventChatter.DispatchGameEvent(bot, "emoted", player->GetName() + " " + emoteDesc);
+}
+

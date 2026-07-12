@@ -93,3 +93,11 @@ public:
 
 
 #endif // MOD_OLLAMA_CHAT_EVENTS_H
+
+class ChatOnEmote : public PlayerScript
+{
+public:
+    ChatOnEmote();
+    void OnPlayerTextEmote(Player* player, uint32 textEmote, uint32 /*emoteNum*/, ObjectGuid guid) override;
+};
+

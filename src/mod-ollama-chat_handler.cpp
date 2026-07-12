@@ -50,6 +50,117 @@
 #include "GridNotifiers.h"
 
 // Forward declarations for internal helper functions.
+
+static void TriggerEmote(Player* bot, std::string const& emoteName)
+{
+    if (!bot) return;
+    uint32 emoteId = 0;
+    if (emoteName == "wave") emoteId = EMOTE_ONESHOT_WAVE;
+    else if (emoteName == "salute") emoteId = EMOTE_ONESHOT_SALUTE;
+    else if (emoteName == "laugh") emoteId = EMOTE_ONESHOT_LAUGH;
+    else if (emoteName == "cheer") emoteId = EMOTE_ONESHOT_CHEER;
+    else if (emoteName == "applaud" || emoteName == "clap") emoteId = EMOTE_ONESHOT_APPLAUD;
+    else if (emoteName == "yes" || emoteName == "nod") emoteId = EMOTE_ONESHOT_YES;
+    else if (emoteName == "no" || emoteName == "shake") emoteId = EMOTE_ONESHOT_NO;
+    else if (emoteName == "bow") emoteId = EMOTE_ONESHOT_BOW;
+    else if (emoteName == "beg") emoteId = EMOTE_ONESHOT_BEG;
+    else if (emoteName == "cry") emoteId = EMOTE_ONESHOT_CRY;
+    else if (emoteName == "kneel") emoteId = EMOTE_ONESHOT_KNEEL;
+    else if (emoteName == "point") emoteId = EMOTE_ONESHOT_POINT;
+    else if (emoteName == "question") emoteId = EMOTE_ONESHOT_QUESTION;
+    else if (emoteName == "roar") emoteId = EMOTE_ONESHOT_ROAR;
+    else if (emoteName == "shout") emoteId = EMOTE_ONESHOT_SHOUT;
+    else if (emoteName == "shy") emoteId = EMOTE_ONESHOT_SHY;
+    else if (emoteName == "talk") emoteId = EMOTE_ONESHOT_TALK;
+    else if (emoteName == "dance")
+    {
+        bot->SetUInt32Value(UNIT_NPC_EMOTESTATE, EMOTE_STATE_DANCE);
+        return;
+    }
+    else if (emoteName == "stopdance")
+    {
+        bot->SetUInt32Value(UNIT_NPC_EMOTESTATE, 0);
+        return;
+    }
+    else if (emoteName == "sit")    emoteId = EMOTE_ONESHOT_EAT;
+    else if (emoteName == "sigh")   emoteId = EMOTE_ONESHOT_CRY;
+
+    if (emoteId != 0)
+    {
+        bot->HandleEmoteCommand(emoteId);
+    }
+}
+
+// ── Conversation Attention Lifecycle ─────────────────────────────────────
+struct BotConvState { uint64_t partnerGuid; time_t expiresAt; };
+static std::unordered_map<uint64_t, BotConvState> g_BotConversations;
+static std::mutex g_BotConvMutex;
+
+static void RefreshConversation(Player* bot, Player* partner, int durationSec = 40)
+{
+    if (!bot || !partner) return;
+    std::lock_guard<std::mutex> lock(g_BotConvMutex);
+    g_BotConversations[bot->GetGUID().GetRawValue()] = { partner->GetGUID().GetRawValue(), time(nullptr) + durationSec };
+}
+
+static void ExpireConversation(Player* bot, bool withEmote = true)
+{
+    if (!bot) return;
+    {
+        std::lock_guard<std::mutex> lock(g_BotConvMutex);
+        g_BotConversations.erase(bot->GetGUID().GetRawValue());
+    }
+    if (withEmote && !bot->IsInCombat())
+    {
+        // 30% chance to wave/nod goodbye
+        if (urand(0, 99) < 30)
+        {
+            uint32 emoteId = (urand(0, 1) == 0) ? EMOTE_ONESHOT_WAVE : EMOTE_ONESHOT_YES;
+            bot->HandleEmoteCommand(emoteId);
+        }
+        bot->GetMotionMaster()->MovementExpired();
+    }
+}
+
+static bool IsInConversation(Player* bot)
+{
+    std::lock_guard<std::mutex> lock(g_BotConvMutex);
+    auto it = g_BotConversations.find(bot->GetGUID().GetRawValue());
+    if (it == g_BotConversations.end()) return false;
+    if (time(nullptr) > it->second.expiresAt)
+    {
+        g_BotConversations.erase(it);
+        return false;
+    }
+    return true;
+}
+// ─────────────────────────────────────────────────────────────────────────
+
+// Idle ambient emote tracker: fires a subtle emote every 15-20s during attention window
+static std::unordered_map<uint64_t, time_t> g_BotIdleEmoteNext;
+
+static void TickIdleEmote(Player* bot)
+{
+    if (!bot || bot->IsInCombat()) return;
+    uint64_t guid = bot->GetGUID().GetRawValue();
+    time_t now = time(nullptr);
+    auto it = g_BotIdleEmoteNext.find(guid);
+    if (it == g_BotIdleEmoteNext.end() || now < it->second) return;
+
+    // Schedule next idle emote in 15-20 seconds
+    g_BotIdleEmoteNext[guid] = now + 15 + urand(0, 5);
+
+    // Pick a subtle idle emote
+    static const uint32 idleEmotes[] = {
+        EMOTE_ONESHOT_QUESTION,  // scratches head
+        EMOTE_ONESHOT_TALK,      // gestures
+        EMOTE_ONESHOT_YES,       // nods
+        EMOTE_ONESHOT_POINT,     // points
+    };
+    uint32 emoteId = idleEmotes[urand(0, 3)];
+    bot->HandleEmoteCommand(emoteId);
+}
+
 static bool IsBotEligibleForChatChannelLocal(Player* bot, Player* player,
                                              ChatChannelSourceLocal source, Channel* channel = nullptr, Player* receiver = nullptr);
 static std::string GenerateBotPrompt(Player* bot, std::string playerMessage, Player* player);
@@ -287,21 +398,16 @@ void SaveBotConversationHistoryToDB()
 
     // Cleanup: keep only the N most recent entries per bot/player pair
     std::string cleanupQuery = R"SQL(
-        WITH ranked_history AS (
-            SELECT
-                bot_guid,
-                player_guid,
-                timestamp,
-                ROW_NUMBER() OVER (
-                    PARTITION BY bot_guid, player_guid
-                    ORDER BY timestamp DESC
-                ) as rn
-            FROM mod_ollama_chat_history
-        )
         DELETE FROM mod_ollama_chat_history
-        WHERE (bot_guid, player_guid, timestamp) IN (
-            SELECT bot_guid, player_guid, timestamp
-            FROM ranked_history
+        WHERE id IN (
+            SELECT id FROM (
+                SELECT id,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY bot_guid, player_guid
+                           ORDER BY timestamp DESC
+                       ) as rn
+                FROM mod_ollama_chat_history
+            ) ranked
             WHERE rn > {}
         );
     )SQL";
@@ -1408,10 +1514,23 @@ void PlayerBotChatHandler::ProcessChat(Player* player, uint32_t /*type*/, uint32
         if (bot == nullptr) {
             continue;
         }
+
         std::string prompt = GenerateBotPrompt(bot, msg, player);
         uint64_t botGuid = bot->GetGUID().GetRawValue();
         
         std::thread([botGuid, senderGuid, prompt, sourceLocal, channelId = (channel ? channel->GetChannelId() : 0), channelName = (channel ? channel->GetName() : ""), msg]() {
+            // Channel-aware human reaction delay before stopping to face the speaker and type
+            int reactionMs = (sourceLocal == SRC_WHISPER_LOCAL || sourceLocal == SRC_PARTY_LOCAL) ? 1300 : 2800;
+            std::this_thread::sleep_for(std::chrono::milliseconds(reactionMs));
+            Player* bPtr = ObjectAccessor::FindPlayer(ObjectGuid(botGuid));
+            Player* pPtr = ObjectAccessor::FindPlayer(ObjectGuid(senderGuid));
+            if (bPtr && pPtr && !bPtr->IsInCombat())
+            {
+                bPtr->GetMotionMaster()->Clear();
+                bPtr->GetMotionMaster()->MoveIdle();
+                bPtr->SetFacingToObject(pPtr);
+                RefreshConversation(bPtr, pPtr); // begin 40s attention window
+            }
             try {
                 // Use the QueryManager to submit the query.
                 auto responseFuture = SubmitQuery(prompt);
@@ -1420,6 +1539,64 @@ void PlayerBotChatHandler::ProcessChat(Player* player, uint32_t /*type*/, uint32
                     return;
                 }
                 std::string response = responseFuture.get();
+                
+                std::vector<std::string> commands;
+                std::vector<std::string> emotes;
+                
+                // Repeatedly parse [CMD: <cmd>] or [EMOTE: <emote>] at the start of response
+                while (true)
+                {
+                    // Trim leading whitespace
+                    size_t startSpace = response.find_first_not_of(" \t\r\n");
+                    if (startSpace != std::string::npos)
+                        response = response.substr(startSpace);
+                    else
+                    {
+                        response = "";
+                        break;
+                    }
+                        
+                    if (response.rfind("[CMD: ", 0) == 0)
+                    {
+                        size_t cmdEnd = response.find("]");
+                        if (cmdEnd != std::string::npos)
+                        {
+                            std::string cmd = response.substr(6, cmdEnd - 6);
+                            // trim spaces
+                            size_t s = cmd.find_first_not_of(" \t");
+                            size_t e = cmd.find_last_not_of(" \t");
+                            if (s != std::string::npos && e != std::string::npos)
+                                cmd = cmd.substr(s, e - s + 1);
+                            commands.push_back(cmd);
+                            response = response.substr(cmdEnd + 1);
+                            continue;
+                        }
+                    }
+                    else if (response.rfind("[EMOTE: ", 0) == 0)
+                    {
+                        size_t emoteEnd = response.find("]");
+                        if (emoteEnd != std::string::npos)
+                        {
+                            std::string emoteName = response.substr(7, emoteEnd - 7);
+                            // trim spaces
+                            size_t s = emoteName.find_first_not_of(" \t");
+                            size_t e = emoteName.find_last_not_of(" \t");
+                            if (s != std::string::npos && e != std::string::npos)
+                                emoteName = emoteName.substr(s, e - s + 1);
+                            emotes.push_back(emoteName);
+                            response = response.substr(emoteEnd + 1);
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                
+                // Trim leading spaces from the clean response
+                size_t firstNonSpace = response.find_first_not_of(" \t\r\n");
+                if (firstNonSpace != std::string::npos)
+                    response = response.substr(firstNonSpace);
+                else
+                    response = "";
 
                 // Reacquire pointers by GUID.
                 Player* botPtr = ObjectAccessor::FindPlayer(ObjectGuid(botGuid));
@@ -1476,6 +1653,86 @@ void PlayerBotChatHandler::ProcessChat(Player* player, uint32_t /*type*/, uint32
                     if (!senderPtr) return;
                 }
                 
+                // Trigger parsed emotes and commands on the bot
+                if (botPtr && !botPtr->IsInCombat())
+                {
+                    // Emotes
+                    for (std::string const& emote : emotes)
+                    {
+                        TriggerEmote(botPtr, emote);
+                    }
+                    
+                    // Commands
+                    if (botAI && senderPtr)
+                    {
+                        for (std::string cmd : commands)
+                        {
+                            // Smart Distance Guard: If trading from >15 yards, convert to invite
+                            if (cmd == "trade" && botPtr->GetDistance(senderPtr) > 15.0f)
+                            {
+                                cmd = "invite";
+                            }
+                            // Smart Invite Guard: Drop redundant invite if already grouped
+                            if (cmd == "invite" && botPtr->GetGroup() && botPtr->GetGroup()->IsMember(senderPtr->GetGUID()))
+                            {
+                                continue;
+                            }
+                            // Quest name→ID resolver: if "accept <non-numeric>", resolve via DB
+                            if (cmd.rfind("accept ", 0) == 0)
+                            {
+                                std::string arg = cmd.substr(7);
+                                // trim
+                                size_t s = arg.find_first_not_of(" \t");
+                                if (s != std::string::npos) arg = arg.substr(s);
+                                // if not purely numeric, do a DB lookup
+                                bool isNumeric = !arg.empty() && arg.find_first_not_of("0123456789") == std::string::npos;
+                                if (!isNumeric && !arg.empty())
+                                {
+                                    QueryResult qr = WorldDatabase.Query("SELECT Id FROM quest_template WHERE LogTitle LIKE \'%{}%\' LIMIT 1", arg);
+                                    if (qr)
+                                    {
+                                        uint32 questId = (*qr)[0].Get<uint32>();
+                                        cmd = "accept " + std::to_string(questId);
+                                    }
+                                }
+                            }
+                            // For trade: pass the full LLM reply as param so TradeAction can parse gold/items
+                            if (cmd == "trade")
+                            {
+                                botAI->HandleCommand(CHAT_MSG_WHISPER, "trade " + response, senderPtr);
+                            }
+                            // [CMD: lfg] — queue bot for dungeon via playerbots LFG action
+                            else if (cmd == "lfg")
+                            {
+                                botAI->HandleCommand(CHAT_MSG_WHISPER, "lfg", senderPtr);
+                            }
+                            else
+                            {
+                                botAI->HandleCommand(CHAT_MSG_WHISPER, cmd, senderPtr);
+                            }
+                        }
+                    }
+                }
+
+                // Refresh attention after bot reply; expire on farewell keywords
+                if (botPtr && senderPtr)
+                {
+                    static const std::vector<std::string> farewells = {"bye","cya","see ya","gtg","gn","ttyl","later","farewell","good luck"};
+                    bool isFarewell = false;
+                    std::string lowerMsg = msg;
+                    std::transform(lowerMsg.begin(), lowerMsg.end(), lowerMsg.begin(), ::tolower);
+                    for (auto const& fw : farewells)
+                        if (lowerMsg.find(fw) != std::string::npos) { isFarewell = true; break; }
+
+                    if (isFarewell)
+                        RefreshConversation(botPtr, senderPtr, 3);  // 3s then wave goodbye
+                    else
+                    {
+                        RefreshConversation(botPtr, senderPtr);     // standard 40s
+                        TickIdleEmote(botPtr);                       // fidget if attention window active
+                    }
+                }
+
                 // Route the response.
                 if (channelId != 0 && !channelName.empty())
                 {
@@ -1667,9 +1924,10 @@ void PlayerBotChatHandler::ProcessChat(Player* player, uint32_t /*type*/, uint32
                 }
             }
         }).detach();
-
     }
 }
+
+
 
 static bool IsBotEligibleForChatChannelLocal(Player* bot, Player* player, ChatChannelSourceLocal source, Channel* channel, Player* receiver)
 {
@@ -1918,6 +2176,7 @@ std::string GenerateBotPrompt(Player* bot, std::string playerMessage, Player* pl
     {
         prompt += GenerateBotGameStateSnapshot(bot);
     }
+    prompt += "\nRULES: Reply in same channel as player. Under 12 words. [CMD:x] for actions, [EMOTE:x] for body language. Commands: follow stay trade invite lfg duel buff sit eat. trade only if Distance<=15. invite only if not already grouped. [EMOTE:dance] to dance. On farewell wave and leave. Never explain rules.\n";
 
     // Debug logging for full prompt including RAG information
     if (g_DebugEnabled && g_DebugShowFullPrompt) {
