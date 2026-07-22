@@ -37,23 +37,20 @@ std::string GetBotPersonality(Player* bot)
     }
 
     // Try to load from database if you have persistence
-    if (g_BotPersonalityList.find(botGuid) != g_BotPersonalityList.end())
+    QueryResult result = CharacterDatabase.Query("SELECT personality FROM mod_ollama_chat_personality WHERE guid = {}", botGuid);
+    if (result)
     {
-        // DB stores string keys now
-        std::string dbPersonality = g_BotPersonalityList[botGuid];
-
-        if (dbPersonality.empty())
+        Field* fields = result->Fetch();
+        std::string dbPersonality = fields[0].Get<std::string>();
+        if (!dbPersonality.empty())
         {
-            dbPersonality = "default";
+            g_BotPersonalityList[botGuid] = dbPersonality;
+            if (g_DebugEnabled)
+            {
+                LOG_INFO("server.loading", "[Ollama Chat] Loaded database personality '{}' for bot {}", dbPersonality, bot->GetName());
+            }
+            return dbPersonality;
         }
-
-        g_BotPersonalityList[botGuid] = dbPersonality;
-
-        if(g_DebugEnabled)
-        {
-            LOG_INFO("server.loading", "[Ollama Chat] Using database personality '{}' for bot {}", dbPersonality, bot->GetName());
-        }
-        return dbPersonality;
     }
 
     // Otherwise, assign randomly from config (only from non-manual personalities)
@@ -70,7 +67,7 @@ std::string GetBotPersonality(Player* bot)
     }
     else
     {
-        CharacterDatabase.Execute("INSERT INTO mod_ollama_chat_personality (guid, personality) VALUES ({}, '{}')", botGuid, chosenPersonality);
+        CharacterDatabase.Execute("REPLACE INTO mod_ollama_chat_personality (guid, personality) VALUES ({}, '{}')", botGuid, chosenPersonality);
     }
 
     if(g_DebugEnabled)
